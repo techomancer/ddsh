@@ -1,14 +1,25 @@
 #include "compat.h"
 #include "context.h"
+#include "debug.h"
 
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
 
+/* llm.h included after context.h to avoid circular dependency —
+ * llm_simple_query is only called from ddsh_ctx_compact() */
+#include "llm.h"
+#include "var.h"
+
 llm_ctx_t g_ctx;
 
-#define CTX_COMPACT_THRESHOLD (96 * 1024)
+static const char *compact_system_prompt =
+    "You are a conversation summarizer. Summarize the following conversation "
+    "history as concisely as possible, preserving all key facts, decisions, "
+    "file contents written, commands run and their output, and any important "
+    "context the assistant will need to continue helping the user. "
+    "Output only the summary, no preamble.";
 
 static const char *role_name(int role)
 {
@@ -21,7 +32,6 @@ static const char *role_name(int role)
     }
 }
 
-/* JSON-escape src into out */
 static int json_escape(ddsh_str_t *out, const char *src, int len)
 {
     int i;
@@ -47,6 +57,16 @@ static int json_escape(ddsh_str_t *out, const char *src, int len)
     return 0;
 }
 
+int ddsh_ctx_limit(void)
+{
+    const char *v = lookupvar("DDSH_CTX_LIMIT");
+    if (v && *v) {
+        int n = atoi(v);
+        if (n > 0) return n;
+    }
+    return LLM_CTX_LIMIT_DEFAULT;
+}
+
 void ddsh_ctx_init(void)
 {
     int i;
@@ -69,8 +89,9 @@ void ddsh_ctx_free(void)
     int i;
     for (i = 0; i < LLM_MAX_MSGS; i++)
         free_msg(&g_ctx.msgs[i]);
-    g_ctx.nmsg        = 0;
-    g_ctx.total_bytes = 0;
+    g_ctx.nmsg          = 0;
+    g_ctx.total_bytes   = 0;
+    g_ctx.prompt_tokens = 0;
 }
 
 int ddsh_ctx_append(int role, const char *text, int len)
@@ -78,13 +99,12 @@ int ddsh_ctx_append(int role, const char *text, int len)
     llm_msg_t *m;
 
     if (g_ctx.nmsg >= LLM_MAX_MSGS) {
-        /* Must compact before we can add more */
         ddsh_ctx_compact();
         if (g_ctx.nmsg >= LLM_MAX_MSGS)
             return -1;
     }
 
-    m = &g_ctx.msgs[g_ctx.nmsg];
+    m               = &g_ctx.msgs[g_ctx.nmsg];
     m->role         = role;
     m->tool_call_id = NULL;
     m->tool_name    = NULL;
@@ -96,7 +116,9 @@ int ddsh_ctx_append(int role, const char *text, int len)
     g_ctx.nmsg++;
     g_ctx.total_bytes += len;
 
-    if (g_ctx.total_bytes > CTX_COMPACT_THRESHOLD)
+    /* Token-based compaction check — only when we have a real count */
+    if (g_ctx.prompt_tokens > 0 &&
+        g_ctx.prompt_tokens > ddsh_ctx_limit())
         ddsh_ctx_compact();
 
     return 0;
@@ -131,17 +153,23 @@ int ddsh_ctx_serialize(ddsh_str_t *out)
 
 void ddsh_ctx_show(void)
 {
-    char buf[128];
-    snprintf(buf, sizeof(buf),
-             "[ddsh] context: %d messages, %d bytes\n",
-             g_ctx.nmsg, g_ctx.total_bytes);
-    write(2, buf, strlen(buf));
+    char buf[256];
+    if (g_ctx.prompt_tokens > 0) {
+        snprintf(buf, sizeof(buf),
+                 "[ddsh] context: %d messages, %d tokens / %d limit, %d bytes\n",
+                 g_ctx.nmsg, g_ctx.prompt_tokens,
+                 ddsh_ctx_limit(), g_ctx.total_bytes);
+    } else {
+        snprintf(buf, sizeof(buf),
+                 "[ddsh] context: %d messages, %d bytes (token count pending)\n",
+                 g_ctx.nmsg, g_ctx.total_bytes);
+    }
+    tty_puts(buf);
 }
 
 void ddsh_ctx_clear(void)
 {
     int i;
-    /* Keep the system message (index 0) if present */
     int keep = (g_ctx.nmsg > 0 && g_ctx.msgs[0].role == LLM_ROLE_SYSTEM) ? 1 : 0;
 
     for (i = keep; i < g_ctx.nmsg; i++)
@@ -154,12 +182,92 @@ void ddsh_ctx_clear(void)
         g_ctx.total_bytes = 0;
         g_ctx.nmsg        = 0;
     }
+    g_ctx.prompt_tokens = 0;
 }
 
 void ddsh_ctx_compact(void)
 {
-    /* Stub: for now just clear old messages beyond the system prompt.
-     * Full LLM-based compaction is wired in after llm.c is complete. */
-    ddsh_ctx_clear();
-    write(2, "[ddsh] context compacted\n", 25);
+    ddsh_str_t history, summary;
+    int i;
+    int keep = (g_ctx.nmsg > 0 && g_ctx.msgs[0].role == LLM_ROLE_SYSTEM) ? 1 : 0;
+
+    /* Need at least something beyond the system message to summarize */
+    if (g_ctx.nmsg <= keep) {
+        tty_puts("[ddsh] context: nothing to compact\n");
+        return;
+    }
+
+    tty_puts("[ddsh] compacting context...\n");
+
+    /* Build plain-text history of all non-system messages */
+    str_init(&history);
+    for (i = keep; i < g_ctx.nmsg; i++) {
+        llm_msg_t *m = &g_ctx.msgs[i];
+        str_appendz(&history, role_name(m->role));
+        str_appendz(&history, ": ");
+        str_append(&history, str_cstr(&m->content), m->content.len);
+        str_appendc(&history, '\n');
+    }
+
+    str_init(&summary);
+    if (llm_simple_query(compact_system_prompt,
+                         str_cstr(&history), &summary) < 0 ||
+        summary.len == 0) {
+        tty_puts("[ddsh] compaction failed, clearing instead\n");
+        str_free(&history);
+        str_free(&summary);
+        ddsh_ctx_clear();
+        return;
+    }
+
+    str_free(&history);
+
+    /* Replace context: keep system msg, add summary as assistant message */
+    for (i = keep; i < g_ctx.nmsg; i++)
+        free_msg(&g_ctx.msgs[i]);
+
+    g_ctx.nmsg          = keep;
+    g_ctx.total_bytes   = keep ? g_ctx.msgs[0].content.len : 0;
+    g_ctx.prompt_tokens = 0;
+
+    {
+        ddsh_str_t notice;
+        str_init(&notice);
+        str_appendz(&notice, "[conversation summary]\n");
+        str_append(&notice, str_cstr(&summary), summary.len);
+        ddsh_ctx_append(LLM_ROLE_ASSISTANT, str_cstr(&notice), notice.len);
+        str_free(&notice);
+    }
+    str_free(&summary);
+
+    tty_puts("[ddsh] context compacted\n");
+}
+
+void ddsh_ctx_dump(const char *path)
+{
+    ddsh_str_t json;
+    FILE *f;
+
+    str_init(&json);
+    if (ddsh_ctx_serialize(&json) < 0) {
+        tty_puts("[ddsh] ctx dump: serialize failed\n");
+        str_free(&json);
+        return;
+    }
+
+    f = fopen(path, "w");
+    if (!f) {
+        tty_puts("[ddsh] ctx dump: cannot open file\n");
+        str_free(&json);
+        return;
+    }
+
+    fwrite(str_cstr(&json), 1, json.len, f);
+    fputc('\n', f);
+    fclose(f);
+    str_free(&json);
+
+    tty_puts("[ddsh] context dumped to ");
+    tty_puts(path);
+    tty_puts("\n");
 }

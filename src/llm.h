@@ -42,4 +42,10 @@ int  llm_stream_response(http_conn_t *c, llm_response_t *r);
  * This is the high-level entry point called from ddsh_llm_query(). */
 int  llm_query(const char *user_input);
 
+/* Send a minimal two-message request (system + user) without touching g_ctx.
+ * Non-streaming. Appends the response text into out.
+ * Returns 0 on success, -1 on error. */
+int  llm_simple_query(const char *system_prompt, const char *user_msg,
+                      ddsh_str_t *out);
+
 #endif /* DDSH_LLM_H */

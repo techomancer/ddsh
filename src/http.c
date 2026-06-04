@@ -7,9 +7,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>   /* strncasecmp */
-#include <stdio.h>
 #include <errno.h>
 #include <signal.h>
 
@@ -22,10 +23,11 @@ void http_init(http_conn_t *c)
     c->port = 0;
     c->path_prefix[0] = '\0';
     str_init(&c->rbuf);
-    c->rhead = 0;
-    c->keep_alive = 0;
-    c->chunked = 0;
-    c->status = 0;
+    c->rhead          = 0;
+    c->keep_alive     = 0;
+    c->chunked        = 0;
+    c->content_length = -1;
+    c->status         = 0;
 }
 
 void http_free(http_conn_t *c)
@@ -43,8 +45,13 @@ int http_connect(http_conn_t *c, const char *host, int port)
     int fd = -1;
     int err;
 
-    if (c->fd >= 0)
-        return 0;  /* already connected */
+    if (c->fd >= 0) {
+        /* Stale socket from a previous interrupted request — close and reconnect */
+        close(c->fd);
+        c->fd = -1;
+        c->rhead = 0;
+        str_reset(&c->rbuf);
+    }
 
     snprintf(portstr, sizeof(portstr), "%d", port);
 
@@ -163,11 +170,12 @@ static int http_fill(http_conn_t *c)
         c->rhead = 0;
     }
 
-again:
     n = read(c->fd, tmp, sizeof(tmp));
     if (n < 0) {
-        if (errno == EINTR)
-            goto again;
+        if (errno == EINTR) {
+            /* Signal received (e.g. SIGINT) — treat as abort, caller cleans up */
+            return -1;
+        }
         return -1;
     }
     if (n == 0)
@@ -243,6 +251,9 @@ int http_skip_headers(http_conn_t *c)
     char line[1024];
     int len;
 
+    c->chunked        = 0;
+    c->content_length = -1;
+
     for (;;) {
         len = http_readline(c, line, sizeof(line));
         if (len < 0)
@@ -250,12 +261,13 @@ int http_skip_headers(http_conn_t *c)
         if (len == 0)
             break;  /* blank line = end of headers */
 
-        /* Detect chunked transfer encoding */
         if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
             if (strstr(line + 18, "chunked"))
                 c->chunked = 1;
         }
-        /* Detect keep-alive */
+        if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            c->content_length = atoi(line + 15);
+        }
         if (strncasecmp(line, "Connection:", 11) == 0) {
             if (strstr(line + 11, "keep-alive"))
                 c->keep_alive = 1;
@@ -296,8 +308,24 @@ int http_read_body(http_conn_t *c, ddsh_str_t *out)
             /* Skip CRLF after chunk data */
             http_readline(c, line, sizeof(line));
         }
+    } else if (c->content_length >= 0) {
+        /* Read exactly content_length bytes */
+        int remaining = c->content_length;
+        while (remaining > 0) {
+            int available = c->rbuf.len - c->rhead;
+            if (available <= 0) {
+                if (http_fill(c) <= 0)
+                    break;
+                available = c->rbuf.len - c->rhead;
+            }
+            int take = available < remaining ? available : remaining;
+            if (str_append(out, c->rbuf.buf + c->rhead, take) < 0)
+                return -1;
+            c->rhead   += take;
+            remaining  -= take;
+        }
     } else {
-        /* Read until connection close */
+        /* No Content-Length — read until connection close */
         for (;;) {
             int n = http_fill(c);
             if (n <= 0)

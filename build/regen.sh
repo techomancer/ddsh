@@ -51,17 +51,10 @@ echo "--> mkinit"
 $CC $CFLAGS -o "$TMPDIR/mkinit" "$DASH/mkinit.c"
 CFILES="$DASH/alias.c $DASH/arith_yacc.c $DASH/arith_yylex.c $DASH/cd.c \
 $DASH/error.c $DASH/eval.c $DASH/exec.c $DASH/expand.c $DASH/histedit.c \
-$DASH/jobs.c $DASH/mail.c $DASH/main.c $DASH/memalloc.c $DASH/miscbltin.c \
-$DASH/mystring.c $DASH/options.c $DASH/output.c $DASH/parser.c $DASH/redir.c \
-$DASH/show.c $DASH/system.c $DASH/trap.c $DASH/var.c \
-$DASH/bltin/printf.c $DASH/bltin/test.c $DASH/bltin/times.c"
-# Include our input.c if it exists (it has its own MKINIT blocks)
-if [ -f "$SRCROOT/src/input.c" ]; then
-    CFILES="$CFILES $SRCROOT/src/input.c"
-else
-    # Fall back to dash's input.c for the stdin_state INIT/RESET blocks
-    CFILES="$CFILES $DASH/input.c"
-fi
+$DASH/input.c $DASH/jobs.c $DASH/mail.c $DASH/main.c $DASH/memalloc.c \
+$DASH/miscbltin.c $DASH/mystring.c $DASH/options.c $DASH/output.c \
+$DASH/parser.c $DASH/redir.c $DASH/show.c $DASH/system.c $DASH/trap.c \
+$DASH/var.c $DASH/bltin/printf.c $DASH/bltin/test.c $DASH/bltin/times.c"
 (cd "$GEN" && "$TMPDIR/mkinit" $CFILES)
 
 echo "==> Done. Generated files in $GEN:"

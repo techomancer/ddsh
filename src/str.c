@@ -76,34 +76,30 @@ int str_appendc(ddsh_str_t *s, char c)
 
 int str_appendf(ddsh_str_t *s, const char *fmt, ...)
 {
-    char scratch[256];
     va_list ap;
-    int needed;
+    int cap, r;
+    char *tmp;
+    int ret;
 
-    /* First try into a stack scratch buffer */
-    va_start(ap, fmt);
-    needed = vsnprintf(scratch, sizeof(scratch), fmt, ap);
-    va_end(ap);
-
-    if (needed < 0)
-        return -1;  /* format error */
-
-    if (needed < (int)sizeof(scratch)) {
-        /* Fit in scratch — fast path */
-        return str_append(s, scratch, needed);
+    for (cap = 256;;) {
+        tmp = (char *)malloc((size_t)cap);
+        if (!tmp)
+            return -1;
+        va_start(ap, fmt);
+        r = vsnprintf(tmp, (size_t)cap, fmt, ap);
+        va_end(ap);
+        /* retry if negative (pre-C99 error) or if output filled the buffer
+         * (IRIX returns n-1 on truncation rather than the would-be length) */
+        if (r >= 0 && r < cap - 1)
+            break;
+        free(tmp);
+        if (cap > 1024 * 1024)
+            return -1;
+        cap *= 2;
     }
-
-    /* Didn't fit: grow and format directly into str buf */
-    if (str_grow(s, s->len + needed) < 0)
-        return -1;
-
-    va_start(ap, fmt);
-    vsnprintf(s->buf + s->len, (size_t)(s->cap - s->len), fmt, ap);
-    va_end(ap);
-
-    s->len += needed;
-    s->buf[s->len] = '\0';
-    return 0;
+    ret = str_append(s, tmp, r);
+    free(tmp);
+    return ret;
 }
 
 const char *str_cstr(const ddsh_str_t *s)

@@ -12,7 +12,7 @@ CC      = cc
 CFLAGS  = -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter
 CPPFLAGS = \
 	-I. -I$(DASH) -I$(GEN) -I$(JSMN) -I$(SRC) \
-	-DBSD=1 -DSHELL -DJOBS=1 \
+	-DBSD=1 -DSHELL -DJOBS=1 -DDDSH=1 \
 	-include $(SRC)/compat.h \
 	-include config.h
 
@@ -28,17 +28,17 @@ X = $(OUTDIR)/x_
 DASH_OBJS = \
 	$(D)alias.o $(D)arith_yacc.o $(D)arith_yylex.o $(D)cd.o \
 	$(D)error.o $(D)eval.o $(D)exec.o $(D)expand.o $(D)histedit.o \
-	$(D)jobs.o $(D)mail.o $(D)main.o $(D)memalloc.o $(D)miscbltin.o \
-	$(D)mystring.o $(D)options.o $(D)output.o $(D)parser.o \
-	$(D)redir.o $(D)show.o $(D)system.o $(D)trap.o $(D)var.o \
-	$(D)printf.o $(D)test.o $(D)times.o
+	$(D)input.o $(D)jobs.o $(D)mail.o $(D)main.o $(D)memalloc.o \
+	$(D)miscbltin.o $(D)mystring.o $(D)options.o $(D)output.o \
+	$(D)parser.o $(D)redir.o $(D)show.o $(D)system.o $(D)trap.o \
+	$(D)var.o $(D)printf.o $(D)test.o $(D)times.o
 
 GEN_OBJS = \
 	$(G)builtins.o $(G)init.o $(G)nodes.o $(G)signames.o $(G)syntax.o
 
 DDSH_OBJS = \
-	$(X)str.o $(X)input.o $(X)router.o $(X)meta.o $(X)http.o \
-	$(X)llm.o $(X)context.o $(X)tools.o $(X)capture.o $(X)ddsh.o
+	$(X)str.o $(X)debug.o $(X)ddsh_input.o $(X)router.o $(X)meta.o \
+	$(X)http.o $(X)llm.o $(X)context.o $(X)tools.o $(X)capture.o $(X)ddsh.o
 
 ALL_OBJS = $(DASH_OBJS) $(GEN_OBJS) $(DDSH_OBJS)
 

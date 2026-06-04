@@ -69,7 +69,11 @@ ddsh_route_t ddsh_route(const char *line)
     if (wlen == 0)
         return ROUTE_PASSTHROUGH;
 
-    /* // meta command */
+    /* "// " (slash slash space) — direct LLM message, skipping router */
+    if (line[0] == '/' && line[1] == '/' && line[2] == ' ')
+        return ROUTE_LLM;
+
+    /* "//word" — meta command */
     if (line[0] == '/' && line[1] == '/')
         return ROUTE_META;
 

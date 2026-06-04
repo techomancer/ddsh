@@ -12,8 +12,9 @@ typedef struct {
     ddsh_str_t rbuf;        /* receive accumulation buffer */
     int        rhead;       /* consumed-up-to index into rbuf */
     int        keep_alive;
-    int        chunked;     /* response is chunked transfer-encoding */
-    int        status;      /* last HTTP status code */
+    int        chunked;        /* response is chunked transfer-encoding */
+    int        content_length; /* -1 = unknown, read until close */
+    int        status;         /* last HTTP status code */
 } http_conn_t;
 
 void http_init(http_conn_t *c);

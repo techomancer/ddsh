@@ -1,0 +1,494 @@
+From 8e42c04b3c65a010ed5ebe519989fc2c8f4849a1 Mon Sep 17 00:00:00 2001
+From: technomancer <dominikbehr@yahoo.com>
+Date: Wed, 3 Jun 2026 20:02:01 -0700
+Subject: [PATCH] ddsh hooks: interactive input hook and ddsh_init call
+
+Add DDSH ifdef hook in preadbuffer() to call ddsh_readline_hook()
+when stdin is a TTY, allowing ddsh to intercept the interactive read
+loop without replacing the entire input.c. Add ddsh_init() call in
+main() before cmdloop(1).
+
+Add post-evaltree hook in cmdloop to call ddsh_cmd_executed() with
+the last passthrough command and its exit status, so the LLM context
+stays aware of what the user is doing in the shell.
+
+IRIX/mipspro fixes
+---
+ src/bltin/printf.c | 18 ++++++++++++++++-
+ src/cd.c           |  2 +-
+ src/exec.c         |  8 +++-----
+ src/expand.c       | 48 +++++++++++++++++++++++++++++-----------------
+ src/input.c        | 12 ++++++++++++
+ src/main.c         | 10 ++++++++++
+ src/memalloc.h     | 10 ++++++++++
+ src/output.c       | 17 +++++++++++++---
+ src/parser.c       | 13 +++++--------
+ src/system.c       |  2 +-
+ src/var.c          |  4 ++--
+ 11 files changed, 105 insertions(+), 39 deletions(-)
+
+diff --git a/src/bltin/printf.c b/src/bltin/printf.c
+index 106aecd..4fcb5b6 100644
+--- a/src/bltin/printf.c
++++ b/src/bltin/printf.c
+@@ -72,6 +72,21 @@ static char  **gargv;
+ 	} \
+ }
+ 
++#ifdef __sgi
++static int aspf_helper(char **sp, const char *f, int *param, int *array,
++                       char *func)
++{
++	switch ((char *)param - (char *)array) {
++	default:
++		return xasprintf(sp, f, array[0], array[1], func);
++	case sizeof(*param):
++		return xasprintf(sp, f, array[0], func);
++	case 0:
++		return xasprintf(sp, f, func);
++	}
++}
++#define ASPF(sp, f, func) aspf_helper(sp, f, param, array, func)
++#else
+ #define ASPF(sp, f, func) ({ \
+ 	int ret; \
+ 	switch ((char *)param - (char *)array) { \
+@@ -87,6 +102,7 @@ static char  **gargv;
+ 	} \
+ 	ret; \
+ })
++#endif
+ 
+ 
+ static int print_escape_str(const char *f, int *param, int *array, char *s)
+@@ -575,7 +591,7 @@ echocmd(int argc, char **argv)
+ 		if (!s || !*++argv)
+ 			fmt = lastfmt;
+ 
+-		nonl = print_escape_str(fmt, NULL, NULL, s ?: nullstr);
++		nonl = print_escape_str(fmt, NULL, NULL, s ? s : nullstr);
+ 	} while (!nonl && *argv);
+ 	return 0;
+ }
+diff --git a/src/cd.c b/src/cd.c
+index bcd1484..fe4c75b 100644
+--- a/src/cd.c
++++ b/src/cd.c
+@@ -218,7 +218,7 @@ updatepwd(const char *dir)
+ 		new = stputs(curdir, new);
+ 	}
+ 	new = makestrspace(strlen(dir) + 2, new);
+-	lim = stackblock() + 1;
++	lim = (char *)stackblock() + 1;
+ 	if (*dir != '/') {
+ 		if (new[-1] != '/')
+ 			USTPUTC('/', new);
+diff --git a/src/exec.c b/src/exec.c
+index 6fe0fed..9163f92 100644
+--- a/src/exec.c
++++ b/src/exec.c
+@@ -177,7 +177,7 @@ static const char *legal_pathopt(const char *opt, const char *term, int magic)
+ 		break;
+ 
+ 	case 1:
+-		opt = prefix(opt, "builtin") ?: prefix(opt, "func");
++		{ char *_t = prefix(opt, "builtin"); opt = _t ? _t : prefix(opt, "func"); }
+ 		break;
+ 
+ 	default:
+@@ -885,10 +885,8 @@ int commandcmd(int argc, char **argv)
+ {
+ 	char *cmd;
+ 	int c;
+-	enum {
+-		VERIFY_BRIEF = 1,
+-		VERIFY_VERBOSE = 2,
+-	} verify = 0;
++	enum { VERIFY_BRIEF = 1, VERIFY_VERBOSE = 2 };
++	int verify = 0;
+ 	const char *path = NULL;
+ 
+ 	while ((c = nextopt("pvV")) != '\0')
+diff --git a/src/expand.c b/src/expand.c
+index 76e67ce..9e70854 100644
+--- a/src/expand.c
++++ b/src/expand.c
+@@ -579,7 +579,7 @@ read:
+ 
+ 	/* Eat all trailing newlines */
+ 	dest = expdest;
+-	for (; dest > ((char *)stackblock() + startloc) && dest[-1] == '\n';)
++	for (; dest > ((char *)(char *)stackblock() + startloc) && dest[-1] == '\n';)
+ 		STUNPUTC(dest);
+ 	expdest = dest;
+ 
+@@ -588,7 +588,7 @@ read:
+ 	TRACE(("evalbackq: size=%d: \"%.*s\"\n",
+ 		(dest - (char *)stackblock()) - startloc,
+ 		(dest - (char *)stackblock()) - startloc,
+-		stackblock() + startloc));
++		(char *)stackblock() + startloc));
+ 
+ out:
+ 	argbackq = argbackq->next;
+@@ -694,7 +694,7 @@ static char *subevalvar(char *start, char *str, int strloc, int startloc,
+ 	if (flag & EXP_DISCARD)
+ 		return p;
+ 
+-	startp = stackblock() + startloc;
++	startp = (char *)stackblock() + startloc;
+ 
+ 	switch (subtype) {
+ 	case VSASSIGN:
+@@ -714,11 +714,11 @@ static char *subevalvar(char *start, char *str, int strloc, int startloc,
+ 		abort();
+ #endif
+ 
+-	rmescend = stackblock() + strloc;
++	rmescend = (char *)stackblock() + strloc;
+ 	str = preglob(rmescend, 0);
+ 	if (FNMATCH_IS_ENABLED) {
+-		startp = stackblock() + startloc;
+-		rmescend = stackblock() + strloc;
++		startp = (char *)stackblock() + startloc;
++		rmescend = (char *)stackblock() + strloc;
+ 		nstrloc = str - (char *)stackblock();
+ 	}
+ 
+@@ -727,8 +727,8 @@ static char *subevalvar(char *start, char *str, int strloc, int startloc,
+ 		rmesc = _rmescapes(startp, RMESCAPE_ALLOC | RMESCAPE_GROW);
+ 		if (rmesc != startp)
+ 			rmescend = expdest;
+-		startp = stackblock() + startloc;
+-		str = stackblock() + nstrloc;
++		startp = (char *)stackblock() + startloc;
++		str = (char *)stackblock() + nstrloc;
+ 	}
+ 	rmescend--;
+ 
+@@ -737,7 +737,7 @@ static char *subevalvar(char *start, char *str, int strloc, int startloc,
+ 	/* VSTRIMLEFT/VSTRIMRIGHTMAX -> scanleft */
+ 	scan = (subtype & 1) ^ zero ? scanleft : scanright;
+ 
+-	endp = stackblock() + strloc - 1;
++	endp = (char *)stackblock() + strloc - 1;
+ 	loc = scan(startp, endp, rmesc, rmescend, str, quotes, zero);
+ 	if (!loc) {
+ 		if (quotes) {
+@@ -908,7 +908,7 @@ struct mbpair {
+ static struct mbpair mbtodest(const char *p, char *q, const char *syntax,
+ 			      size_t len)
+ {
+-	mbstate_t mbs = {};
++	mbstate_t mbs = {0};
+ 	struct mbpair mbp;
+ 	char *q0 = q;
+ 	size_t ml;
+@@ -1142,7 +1142,7 @@ value:
+ 	}
+ 
+ 	if (discard)
+-		expdest = (char *)stackblock() + start;
++		expdest = (char *)(char *)stackblock() + start;
+ 
+ 	return len;
+ }
+@@ -1183,7 +1183,7 @@ static unsigned ifsisifs(const char *p, unsigned ml, const char *ifs)
+ 
+ 	if (likely(ifs[0]) && unlikely(wcifs)) {
+ 		if (wc & 0x80) {
+-			mbstate_t mbst = {};
++			mbstate_t mbst = {0};
+ 			wchar_t wc2;
+ 
+ 			if (mbrtowc(&wc2, p, ml, &mbst) != ml)
+@@ -1199,7 +1199,7 @@ static unsigned ifsisifs(const char *p, unsigned ml, const char *ifs)
+ 	}
+ 
+ 	if (isifs)
+-		isdefifs = iswspace(wc ?: ifs0);
++		isdefifs = iswspace(wc ? wc : ifs0);
+ 
+ out:
+ 	return isifs << 1 | isdefifs;
+@@ -1408,7 +1408,7 @@ out:
+ 
+ void changeifs(const char *ifs)
+ {
+-	mbstate_t mbs = {};
++	mbstate_t mbs = {0};
+ 	wchar_t *nwcifs;
+ 	unsigned mb = 0;
+ 	size_t len = 0;
+@@ -1496,14 +1496,20 @@ static void expandmeta_glob(struct strlist *str)
+ 
+ 		INTOFF;
+ 		p = preglob(str->text, RMESCAPE_HEAP);
++#if defined(GLOB_NOMAGIC) && !defined(__sgi)
+ 		i = glob64(p, GLOB_ALTDIRFUNC | GLOB_NOMAGIC, 0, &pglob);
++#else
++		i = glob64(p, GLOB_ALTDIRFUNC, 0, &pglob);
++#endif
+ 		if (p != str->text)
+ 			ckfree(p);
+ 		switch (i) {
+ 		case 0:
++#if defined(GLOB_NOMAGIC) && !defined(__sgi)
+ 			if ((pglob.gl_flags & (GLOB_NOMAGIC | GLOB_NOCHECK)) ==
+ 			    (GLOB_NOMAGIC | GLOB_NOCHECK))
+ 				goto nometa2;
++#endif
+ 			addglob(&pglob);
+ 			globfree64(&pglob);
+ 			INTON;
+@@ -1543,8 +1549,10 @@ expandmeta(struct strlist *str)
+ {
+ 	/* TODO - EXP_REDIR */
+ 
+-	if (GLOB_IS_ENABLED)
+-		return expandmeta_glob(str);
++	if (GLOB_IS_ENABLED) {
++		expandmeta_glob(str);
++		return;
++	}
+ 
+ 	while (str) {
+ 		struct strlist **savelastp;
+@@ -1730,8 +1738,12 @@ static char *expmeta(char *name, unsigned name_len, size_t expdir_len)
+ 
+ 		if (*dname == '.' && !matchdot)
+ 			goto check_int;
++#ifdef DT_UNKNOWN
+ 		if (c && dp->d_type != DT_DIR && dp->d_type != DT_LNK &&
+ 		    dp->d_type != DT_UNKNOWN)
++#else
++		if (0)
++#endif
+ 			goto check_int;
+ 		len = strlen(dname) + 1;
+ 		p = dname;
+@@ -1854,7 +1866,7 @@ patmatch(char *pattern, const char *string)
+ static __attribute__((noinline)) int ccmatch(char *p, const char *mbc, int ml,
+ 					     char **r)
+ {
+-	mbstate_t mbst = {};
++	mbstate_t mbst = {0};
+ 	wctype_t type;
+ 	wchar_t wc;
+ 	char *q;
+@@ -2070,7 +2082,7 @@ _rmescapes(char *str, int flag)
+ 			int strloc = str - (char *)stackblock();
+ 
+ 			r = makestrspace(fulllen, expdest);
+-			str = (char *)stackblock() + strloc;
++			str = (char *)(char *)stackblock() + strloc;
+ 			p = str + len;
+ 		} else if (flag & RMESCAPE_HEAP) {
+ 			r = ckmalloc(fulllen);
+diff --git a/src/input.c b/src/input.c
+index 0fb2f18..2607760 100644
+--- a/src/input.c
++++ b/src/input.c
+@@ -60,6 +60,10 @@
+ #include "system.h"
+ #include "trap.h"
+ 
++#ifdef DDSH
++#include "ddsh_input.h"
++#endif
++
+ #define IBUFSIZ (BUFSIZ + PUNGETC_MAX + 1)
+ 
+ MKINIT
+@@ -385,6 +389,14 @@ eof:
+ 	}
+ 	flushall();
+ 
++#ifdef DDSH
++	if (stdin_istty && parsefile->fd == 0) {
++		int r = ddsh_readline_hook(parsefile);
++		if (r != DDSH_HOOK_PASSTHROUGH)
++			return r;
++	}
++#endif
++
+ 	q = parsefile->nextc;
+ 	something = !first;
+ 
+diff --git a/src/main.c b/src/main.c
+index 5d25b8d..19a5e23 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -60,6 +60,8 @@
+ #include "mystring.h"
+ #include "exec.h"
+ #include "cd.h"
++#include "ddsh.h"
++#include "ddsh_input.h"
+ 
+ #define PROFILE 0
+ 
+@@ -178,6 +180,7 @@ state3:
+ 
+ 	if (sflag || minusc == NULL) {
+ state4:	/* XXX ??? - why isn't this before the "if" statement */
++		ddsh_init();
+ 		cmdloop(1);
+ 	}
+ exit:
+@@ -247,6 +250,13 @@ cmdloop(int top)
+ 			i = evaltree(n, 0);
+ 			if (n)
+ 				status = i;
++#ifdef DDSH
++			if (iflag && top) {
++				const char *cmd = ddsh_get_last_cmd();
++				if (cmd && *cmd)
++					ddsh_cmd_executed(cmd, i);
++			}
++#endif
+ 		}
+ 		popstackmark(&smark);
+ 
+diff --git a/src/memalloc.h b/src/memalloc.h
+index 1895c1e..0004665 100644
+--- a/src/memalloc.h
++++ b/src/memalloc.h
+@@ -79,6 +79,15 @@ static inline char *_STPUTC(int c, char *p) {
+ #define stackblocksize() stacknleft
+ #define STARTSTACKSTR(p) ((p) = stackblock())
+ #define STPUTC(c, p) ((p) = _STPUTC((c), (p)))
++#ifdef __sgi
++#define CHECKSTRSPACE(n, p) \
++	do { \
++		char *_q = (p); \
++		size_t _l = (size_t)(n); \
++		if ((size_t)(sstrend - _q) < _l) \
++			(p) = makestrspace(_l, _q); \
++	} while (0)
++#else
+ #define CHECKSTRSPACE(n, p) \
+ 	({ \
+ 		char *_q = (p); \
+@@ -88,6 +97,7 @@ static inline char *_STPUTC(int c, char *p) {
+ 			(p) = makestrspace(_l, _q); \
+ 		0; \
+ 	})
++#endif
+ #define USTPUTC(c, p)	(*p++ = (c))
+ #define STACKSTRNUL(p)	((p) == sstrend? (p = growstackstr(), *p = '\0') : (*p = '\0'))
+ #define STUNPUTC(p)	(--p)
+diff --git a/src/output.c b/src/output.c
+index e9ee9b4..67313ef 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -299,9 +299,20 @@ static int xvasprintf(char **sp, size_t size, const char *f, va_list ap)
+ 	va_copy(ap2, ap);
+ 	len = xvsnprintf(*sp, size, f, ap2);
+ 	va_end(ap2);
++#ifdef __sgi
++	/*
++	 * IRIX vsnprintf returns -1 on truncation (pre-C99).  Treat it
++	 * as "didn't fit" and retry with a large allocation.  Calling
++	 * sh_error here would re-enter doformat → xvasprintf → infinite
++	 * recursion and a stack overflow.
++	 */
++	if (len < 0)
++		len = stackblocksize();
++#else
+ 	if (len < 0)
+ 		sh_error("xvsnprintf failed");
+-	if (len < size)
++#endif
++	if (len < (int)size)
+ 		return len;
+ 
+ 	s = stalloc((len >= stackblocksize() ? len : stackblocksize()) + 1);
+@@ -408,9 +419,9 @@ xvsnprintf(char *outbuf, size_t length, const char *fmt, va_list ap)
+ {
+ 	int ret;
+ 
+-#ifdef __sun
++#if defined(__sun) || defined(__sgi)
+ 	/*
+-	 * vsnprintf() on older versions of Solaris returns -1 when
++	 * vsnprintf() on older Solaris and IRIX returns -1 when
+ 	 * passed a length of 0.  To avoid this, use a dummy
+ 	 * 1-character buffer instead.
+ 	 */
+diff --git a/src/parser.c b/src/parser.c
+index 412e876..8573384 100644
+--- a/src/parser.c
++++ b/src/parser.c
+@@ -888,7 +888,7 @@ static void synstack_pop(struct synstack **stack)
+ unsigned getmbc(int c, char *out, int mode)
+ {
+ 	char *const start = out;
+-	mbstate_t mbst = {};
++	mbstate_t mbst = {0};
+ 	unsigned ml = 0;
+ 	size_t ml2;
+ 	wchar_t wc;
+@@ -1475,10 +1475,8 @@ badsub:
+ 
+ 		if ((newsyn != synstack->syntax || synstack->innerdq) &&
+ 		    subtype != VSNORMAL) {
+-			synstack_push(&synstack,
+-				      synstack->prev ?:
+-				      alloca(sizeof(*synstack)),
+-				      newsyn);
++			{ void *_stk = synstack->prev ? synstack->prev : alloca(sizeof(*synstack));
++			synstack_push(&synstack, _stk, newsyn); }
+ 
+ 			synstack->varpushed++;
+ 			synstack->dblquote = newsyn != BASESYNTAX;
+@@ -1632,9 +1630,8 @@ parsebackq: {
+  */
+ parsearith: {
+ 
+-	synstack_push(&synstack,
+-		      synstack->prev ?: alloca(sizeof(*synstack)),
+-		      ARISYNTAX);
++	{ void *_stk = synstack->prev ? synstack->prev : alloca(sizeof(*synstack));
++	synstack_push(&synstack, _stk, ARISYNTAX); }
+ 	synstack->dblquote = 1;
+ 	if (chkeofmark)
+ 		USTPUTC(c, out);
+diff --git a/src/system.c b/src/system.c
+index 844a641..4d850a2 100644
+--- a/src/system.c
++++ b/src/system.c
+@@ -64,7 +64,7 @@
+ #ifndef HAVE_MEMPCPY
+ void *mempcpy(void *dest, const void *src, size_t n)
+ {
+-	return memcpy(dest, src, n) + n;
++	return (char *)memcpy(dest, src, n) + n;
+ }
+ #endif
+ 
+diff --git a/src/var.c b/src/var.c
+index eb4075f..5be2760 100644
+--- a/src/var.c
++++ b/src/var.c
+@@ -156,7 +156,7 @@ RESET {
+ 
+ static char *varnull(const char *s)
+ {
+-	return (strchr(s, '=') ?: nullstr - 1) + 1;
++	{ char *_p = strchr(s, '='); return (_p ? _p : nullstr - 1) + 1; }
+ }
+ 
+ /*
+@@ -327,7 +327,7 @@ lookupvar(const char *name)
+ 
+ intmax_t lookupvarint(const char *name)
+ {
+-	return atomax(lookupvar(name) ?: nullstr, 0);
++	{ const char *_v = lookupvar(name); return atomax(_v ? _v : nullstr, 0); }
+ }
+ 
+ 
+-- 
+2.53.0
+

@@ -51,31 +51,25 @@ fail:
     return -1;
 }
 
-static void drain_pipe(int fd, ddsh_str_t *out)
+/* Blocking read until EOF — safe because we already closed the write end,
+ * so read() will return 0 once all writers (including forked children) exit. */
+static void drain_pipe_blocking(int fd, ddsh_str_t *out)
 {
     char tmp[DRAIN_CHUNK];
     ssize_t n;
-    int flags;
-
-    /* Set non-blocking so we don't hang if there's nothing left */
-    flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
     for (;;) {
         n = read(fd, tmp, sizeof(tmp));
         if (n > 0) {
             str_append(out, tmp, (int)n);
         } else if (n == 0) {
-            break;
+            break;  /* EOF — all writers closed their end */
         } else {
             if (errno == EINTR)
                 continue;
-            break;  /* EAGAIN or error — no more data */
+            break;
         }
     }
-
-    /* Restore blocking */
-    fcntl(fd, F_SETFL, flags);
 }
 
 void capture_end(capture_t *cs)
@@ -92,15 +86,22 @@ void capture_end(capture_t *cs)
         cs->saved_err = -1;
     }
 
-    /* Drain the read ends */
+    /* Drain the read ends — switch to blocking so we get all output from
+     * pipeline children that may still be writing after evalstring returns */
     if (cs->pipe_out[0] >= 0) {
-        drain_pipe(cs->pipe_out[0], &cs->buf);
+        drain_pipe_blocking(cs->pipe_out[0], &cs->buf);
         close(cs->pipe_out[0]);
         cs->pipe_out[0] = -1;
     }
     if (cs->pipe_err[0] >= 0) {
-        str_appendz(&cs->buf, "[stderr] ");
-        drain_pipe(cs->pipe_err[0], &cs->buf);
+        ddsh_str_t errbuf;
+        str_init(&errbuf);
+        drain_pipe_blocking(cs->pipe_err[0], &errbuf);
+        if (errbuf.len > 0) {
+            str_appendz(&cs->buf, "[stderr]\n");
+            str_append(&cs->buf, str_cstr(&errbuf), errbuf.len);
+        }
+        str_free(&errbuf);
         close(cs->pipe_err[0]);
         cs->pipe_err[0] = -1;
     }
