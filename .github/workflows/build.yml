@@ -1,0 +1,27 @@
+name: Linux build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Apply ddsh patch to dash
+        run: |
+          cd dash
+          git apply ../0001-ddsh-hooks-interactive-input-hook-and-ddsh_init-call.patch
+
+      - name: Build
+        run: make -C build/linux -j$(nproc)
+
+      - name: Check binary exists
+        run: test -x build/linux/ddsh
